@@ -180,14 +180,14 @@ ANALYSIS:
 
 STRICT RULES:
 1. Keep ALL factual information (companies, dates, education, actual achievements) EXACTLY the same
-2. DO NOT invent experience or skills the candidate doesn't have
+2. DO NOT invent experience or skills which not related to experience and current skills the candidate doesn't have
 3. Rewrite the PROFILE/SUMMARY section to directly target this role
 4. Reorder bullet points to put most relevant ones first
 5. Naturally incorporate JD keywords where they genuinely fit existing experience
 6. Keep existing quantified achievements (percentages, numbers)
 7. Mirror language from the JD where it accurately describes the candidate's experience
 8. Maintain the same resume structure and section headers
-
+9. add skills desing and heading more related to common keywords
 Return ONLY the complete tailored resume text, no explanations, no metadata, no formatting markers.`;
     const result = await model.generateContent(prompt);
     return result.response.text();
