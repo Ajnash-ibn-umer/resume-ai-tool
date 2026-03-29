@@ -117,36 +117,141 @@ export class GoogleDocsService {
    * Used to update the tailored resume copy.
    */
   async updateDocumentContent(documentId: string, newContent: string): Promise<void> {
-    // First, get the current document to find the end index
     const doc = await this.docs.documents.get({ documentId });
-    const endIndex = doc.data.body?.content?.reduce((max, el) => {
-      const elEnd = el.endIndex ?? 0;
-      return elEnd > max ? elEnd : max;
-    }, 1) ?? 1;
+    const sectionHeaders = ['PROFILE', 'SKILLS', 'PROFESSIONAL EXPERIENCE', 'RELEVANT WORKS', 'OPENSOURCE', 'EDUCATION', 'EDUCATIONAL EXPERIENCE'];
 
-    const requests: docs_v1.Schema$Request[] = [];
+    // 1. Extract new content into matched sections
+    const newSections = this.parseSections(newContent);
+    const newSectionsMap = new Map(newSections.map(s => [s.title, s.content]));
 
-    // Delete all existing content (except the trailing newline at index 1)
-    if (endIndex > 2) {
-      requests.push({
-        deleteContentRange: {
-          range: { startIndex: 1, endIndex: endIndex - 1 },
-        },
-      });
+    // 2. Locate blocks in Google Doc
+    const blocks: { text: string; startIndex: number; endIndex: number }[] = [];
+    const extractBlockText = (elements: docs_v1.Schema$StructuralElement[]) => {
+      let text = '';
+      for (const el of elements || []) {
+        if (el.paragraph) {
+          text += el.paragraph.elements?.map(e => e.textRun ? (e.textRun.content || '') : '').join('') || '';
+        }
+      }
+      return text;
+    };
+
+    const processElements = (elements: docs_v1.Schema$StructuralElement[]) => {
+      for (const el of elements || []) {
+        if (el.paragraph) {
+          blocks.push({
+            text: extractBlockText([el]),
+            startIndex: el.startIndex ?? 0,
+            endIndex: (el.endIndex ?? 0) - 1, 
+          });
+        } else if (el.table) {
+          for (const row of el.table.tableRows ?? []) {
+            for (const cell of row.tableCells ?? []) {
+              const contentElements = cell.content || [];
+              if (contentElements.length > 0) {
+                blocks.push({
+                  text: extractBlockText(contentElements),
+                  startIndex: contentElements[0].startIndex ?? 0,
+                  endIndex: (contentElements[contentElements.length - 1].endIndex ?? 1) - 1,
+                });
+              }
+              // Do NOT recurse into cell.content to avoid duplicate sub-blocks!
+            }
+          }
+        }
+      }
+    };
+
+    // Extract blocks
+    processElements(doc.data.body?.content ?? []);
+
+    // 3. Match blocks against section headers
+    interface SectionRange {
+      title: string;
+      startIndex: number;
+      endIndex: number;
+    }
+    const sectionRanges: SectionRange[] = [];
+    let pendingHeader: string | null = null;
+
+    for (const block of blocks) {
+      const text = block.text;
+      const upperText = text.trim().toUpperCase();
+
+      if (pendingHeader) {
+        if (upperText.length > 0) {
+          sectionRanges.push({
+            title: pendingHeader,
+            startIndex: block.startIndex,
+            endIndex: block.endIndex,
+          });
+          pendingHeader = null;
+        }
+        continue;
+      }
+
+      const matchedHeader = sectionHeaders.find(h => upperText.startsWith(h));
+      if (matchedHeader) {
+        if (upperText.length <= matchedHeader.length + 15) {
+          // Header is alone in the block
+          pendingHeader = matchedHeader;
+        } else {
+          // Content is in the same block, after the header
+          const headerIdx = text.toUpperCase().indexOf(matchedHeader) + matchedHeader.length;
+          const lineBreakIdx = text.indexOf('\n', headerIdx);
+          const contentStartOffset = lineBreakIdx !== -1 ? lineBreakIdx + 1 : headerIdx;
+          
+          sectionRanges.push({
+            title: matchedHeader,
+            startIndex: block.startIndex + contentStartOffset,
+            endIndex: block.endIndex,
+          });
+        }
+      }
     }
 
-    // Insert new content
-    requests.push({
-      insertText: {
-        location: { index: 1 },
-        text: newContent,
-      },
-    });
+    // 4. Create batch update requests in reverse order to prevent index shifting
+    const requests: docs_v1.Schema$Request[] = [];
+    sectionRanges.sort((a, b) => b.startIndex - a.startIndex);
 
-    await this.docs.documents.batchUpdate({
-      documentId,
-      requestBody: { requests },
-    });
+    for (const range of sectionRanges) {
+      if (range.endIndex <= range.startIndex) continue; // Invalid range
+      
+      const newText = newSectionsMap.get(range.title);
+      if (newText !== undefined) {
+        const textToInsert = newText.endsWith('\n') ? newText : newText + '\n';
+        const insertedLength = textToInsert.length;
+
+        // Insert new content FIRST. By inserting instead of deleting first,
+        // the new text inherits the exact paragraph styles, fonts, and colors of the first character!
+        if (textToInsert.trim()) {
+          requests.push({
+            insertText: {
+              location: { index: range.startIndex },
+              text: textToInsert,
+            },
+          });
+        }
+
+        // Delete old content SECOND. Shift deletion range bounds by the newly inserted length!
+        requests.push({
+          deleteContentRange: {
+            range: { 
+              startIndex: range.startIndex + insertedLength, 
+              endIndex: range.endIndex + insertedLength 
+            },
+          },
+        });
+      }
+    }
+
+    // 5. Execute batch update
+    if (requests.length > 0) {
+      await this.docs.documents.batchUpdate({
+        documentId,
+        requestBody: { requests },
+      });
+    }
   }
 
   /**
